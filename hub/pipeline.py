@@ -20,6 +20,7 @@ from pathlib import Path
 
 from . import config, db
 from .alerts import Notifier, Rules
+from .gen_airband import in_hours, parse_hours
 from .transcribe import Transcriber, extract_km
 
 log = logging.getLogger("camphub.pipeline")
@@ -177,6 +178,8 @@ class Worker:
         t = cfg.get("transcribe", {})
         self.enabled = bool(t.get("enabled", True))
         self.low_v = float(t.get("low_battery_volts", 0) or 0)
+        self.defer_hours = parse_hours(t.get("defer_hours"))
+        self.clock = datetime.now
         self.tr = transcriber or Transcriber(t)
         self.notifier = notifier
         self.rules = rules
@@ -187,6 +190,12 @@ class Worker:
         v = read_status(self.status_dir, "power").get("volts")
         return v is not None and v < self.low_v
 
+    def deferring(self) -> bool:
+        """True when only priority-1 (party/SAR) calls should be transcribed now:
+        battery low, or inside the night window set by transcribe.defer_hours."""
+        night = self.defer_hours is not None and in_hours(self.defer_hours, self.clock().time())
+        return night or self.battery_low()
+
     def step(self, conn) -> bool:
         """Process one queued call. Returns False when there was nothing to do."""
         row = db.next_pending(conn)
@@ -195,8 +204,9 @@ class Worker:
         if not self.enabled or not self.tr.available(big=bool(row["want_big"])):
             db.set_result(conn, row["id"], status="skipped")
             return True
-        if self.battery_low() and row["priority"] > 1:
-            # Save power: only party/SAR get transcribed until the battery recovers.
+        if row["priority"] > 1 and self.deferring():
+            # Save power: road calls wait (still recorded and listed) until
+            # morning or until the battery recovers. Party/SAR never wait.
             return False
         path = Path(row["path"])
         if not path.exists():
@@ -227,7 +237,7 @@ class Worker:
                 busy = self.step(conn)
                 write_status(self.status_dir, "pipeline", {
                     "ts": time.time(), "queue": db.pending_count(conn),
-                    "battery_saver": self.battery_low(),
+                    "battery_saver": self.deferring(),
                 })
             except Exception:
                 log.exception("worker error")

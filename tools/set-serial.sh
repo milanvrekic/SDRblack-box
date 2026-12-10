@@ -9,6 +9,6 @@ SERIAL=${1:?usage: set-serial.sh SERIAL (8 digits)}
 [[ "$SERIAL" =~ ^[0-9]{8}$ ]] || { echo "serial must be 8 digits"; exit 1; }
 n=$(rtl_test -t 2>&1 | grep -c "^  [0-9]*:" || true)
 [ "$n" = "1" ] || { echo "plug in exactly one dongle (found $n)"; exit 1; }
-systemctl stop camphub-airband 2>/dev/null || true
+systemctl stop camphub-recorder 2>/dev/null || true
 rtl_eeprom -d 0 -s "$SERIAL" <<< "y"
-echo "Done. Unplug and replug the dongle, then: sudo systemctl start camphub-airband"
+echo "Done. Unplug and replug the dongle, then: sudo systemctl start camphub-recorder"

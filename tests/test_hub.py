@@ -322,3 +322,82 @@ def test_weather_dedupe(tmp_path, monkeypatch):
     assert weather.check(conn, notes, w) == 0
     feats[0]["properties"]["publication_datetime"] = "2026-12-11T10:00Z"   # re-issued
     assert weather.check(conn, notes, w) == 1
+
+
+# ---------------------------------------------------------------- battery savings
+from datetime import datetime as _dt, time as _t  # noqa: E402
+
+from hub import recorder  # noqa: E402
+
+
+def test_lowest_sample_rate_that_fits():
+    plan = config.load_channels(REPO / "config" / "channels.yaml")
+    rates = {d["name"]: gen_airband.plan_window([c["freq"] for c in d["channels"]])[0] for d in plan["dongles"]}
+    assert rates == {"road": 2.048, "party": 1.536}  # SAR-STN sits on the 1.024 centre
+    assert gen_airband.plan_window([149.40, 149.52])[0] == 1.024
+    assert gen_airband.plan_window([146.52, 148.2])[0] == 2.048
+    assert gen_airband.plan_window([146.0, 148.1])[0] == 2.4
+
+
+def test_hours():
+    h = gen_airband.parse_hours("22:00-06:00")
+    assert gen_airband.in_hours(h, _t(23, 0)) and gen_airband.in_hours(h, _t(5, 59))
+    assert not gen_airband.in_hours(h, _t(6, 0)) and not gen_airband.in_hours(h, _t(12, 0))
+    day = gen_airband.parse_hours("05:00-21:00")
+    assert gen_airband.in_hours(day, _t(5, 0)) and not gen_airband.in_hours(day, _t(21, 0))
+    assert gen_airband.parse_hours("") is None
+    with pytest.raises(gen_airband.PlanError):
+        gen_airband.parse_hours("25:00-06:00")
+
+
+def test_render_respects_schedule():
+    plan = config.load_channels(REPO / "config" / "channels.yaml")
+    night = gen_airband.render(plan, "/x", _t(2, 0))
+    day = gen_airband.render(plan, "/x", _t(12, 0))
+    assert "RR-01" not in night and "SAR-RPT" in night
+    assert "RR-01" in day and "SAR-RPT" in day
+
+
+class FakeProc:
+    def __init__(self, cmd):
+        self.cmd, self.returncode, self.signals = cmd, None, []
+
+    def poll(self):
+        return self.returncode
+
+    def send_signal(self, s):
+        self.signals.append(s); self.returncode = 0
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+    def kill(self):
+        self.returncode = -9
+
+
+def test_recorder_switches_dongles_on_schedule(cfg):
+    procs, now = [], [_dt(2026, 12, 10, 12, 0)]
+    r = recorder.Recorder(cfg, popen=lambda cmd: procs.append(FakeProc(cmd)) or procs[-1], clock=lambda: now[0])
+    conn = db.connect(cfg["paths"]["db"])
+    assert r.tick(conn) == ("road", "party")
+    assert "RR-01" in r.conf_path.read_text()
+    assert r.tick(conn) == ("road", "party") and len(procs) == 1     # no needless restart
+    now[0] = _dt(2026, 12, 10, 23, 0)
+    assert r.tick(conn) == ("party",) and len(procs) == 2 and procs[0].signals
+    assert "RR-01" not in r.conf_path.read_text()
+    ev = conn.execute("SELECT message FROM events WHERE kind='system' ORDER BY id DESC").fetchone()[0]
+    assert "off: road" in ev
+    procs[-1].returncode = 1                                          # crash: restarted
+    assert r.tick(conn) == ("party",) and len(procs) == 3
+
+
+def test_worker_defers_road_at_night(cfg):
+    conn, road = _queued(cfg, "RR-12", "road", 2, ts=20)
+    w = pipeline.Worker(cfg, Recorder(), alerts.Rules(cfg["alerts"]), transcriber=FakeTr())
+    w.clock = lambda: _dt(2026, 12, 10, 23, 30)
+    assert w.step(conn) is False
+    _, party = _queued(cfg, "PARTY", "party", 1, ts=5)
+    assert w.step(conn) is True
+    w.clock = lambda: _dt(2026, 12, 11, 7, 0)
+    assert w.step(conn) is True
+    assert {r[0] for r in conn.execute("SELECT status FROM calls")} == {"done"}

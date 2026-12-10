@@ -18,6 +18,9 @@
 dongles:
   - name: road
     serial: "00000101"
+    # Logging trucks mostly run by day: this dongle stops streaming outside
+    # these hours (Pi local time) to save battery. Delete the line for 24 h.
+    hours: "05:00-21:00"
     gain: 35          # dB. Lower it if trucks next to camp distort.
     squelch_snr: 9    # dB above noise to open squelch. Raise if static gets recorded.
     channels:

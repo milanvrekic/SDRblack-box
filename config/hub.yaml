@@ -13,6 +13,7 @@ recorder:
   min_duration: 0.7         # seconds; shorter clips are key-ups / squelch tails
   delete_short: true        # delete those short clips instead of archiving
   keep_days: 60             # audio older than this is deleted (log text is kept)
+  airband_bin: /usr/local/bin/rtl_airband
 
 transcribe:
   enabled: true
@@ -31,8 +32,10 @@ transcribe:
     logging truck, lowbed, up, down, clear, copy, over, SAR, search and rescue,
     helicopter, LZ, mayday.
   min_words: 2              # fewer words = treated as no speech
-  # Skip transcription when the battery is below this (volts). 0 disables.
+  # Road calls wait (still recorded) while the battery is below this (volts),
+  # and during defer_hours. Party and SAR calls are always transcribed at once.
   low_battery_volts: 12.3
+  defer_hours: "22:00-06:00"   # Pi local time; blank = never defer
 
 alerts:
   ntfy_url: http://127.0.0.1:2586/camphub
