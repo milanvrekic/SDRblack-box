@@ -1,0 +1,83 @@
+# Channel plan for the camp radio hub.
+#
+# Each dongle listens to ONE window of at most ~2.2 MHz (RTL-SDR at 2.4 MS/s,
+# minus a margin at the edges). Every channel listed under a dongle is
+# recorded at the same time. Run `python -m hub.gen_airband` after editing:
+# it checks the window and writes the RTLSDR-Airband config.
+#
+# Set each dongle's serial once with tools/set-serial.sh so the Pi always
+# knows which physical dongle is which.
+#
+# group:    party | road | sar | other   (used for alerts and filters)
+# priority: 1 = transcribed first. Party traffic should be 1.
+#
+# Sources (checked 2026-12-10):
+#   RR / LD: ISED Appendix RR notice, Jan 2022; RR list as published by ISED.
+#   SAR:     ISED Appendix I2 (SAR in BC), last revised 2012: verify locally.
+
+dongles:
+  - name: road
+    serial: "00000101"
+    gain: 35          # dB. Lower it if trucks next to camp distort.
+    squelch_snr: 9    # dB above noise to open squelch. Raise if static gets recorded.
+    channels:
+      - {label: RR-01, freq: 150.080, group: road, priority: 2}
+      - {label: RR-02, freq: 150.110, group: road, priority: 2}
+      - {label: RR-03, freq: 150.140, group: road, priority: 2}
+      - {label: RR-04, freq: 150.185, group: road, priority: 2}
+      - {label: RR-05, freq: 150.200, group: road, priority: 2}
+      - {label: RR-06, freq: 150.245, group: road, priority: 2}
+      - {label: RR-07, freq: 150.260, group: road, priority: 2}
+      - {label: RR-08, freq: 150.320, group: road, priority: 2}
+      - {label: RR-09, freq: 150.365, group: road, priority: 2}
+      - {label: RR-10, freq: 150.410, group: road, priority: 2}
+      - {label: RR-11, freq: 150.440, group: road, priority: 2}
+      - {label: RR-12, freq: 150.500, group: road, priority: 2}
+      - {label: RR-13, freq: 150.530, group: road, priority: 2}
+      - {label: RR-14, freq: 150.545, group: road, priority: 2}
+      - {label: RR-15, freq: 150.560, group: road, priority: 2}
+      - {label: RR-16, freq: 150.590, group: road, priority: 2}
+      - {label: RR-17, freq: 150.680, group: road, priority: 2}
+      - {label: RR-18, freq: 150.710, group: road, priority: 2}
+      - {label: RR-19, freq: 150.770, group: road, priority: 2}
+      - {label: RR-20, freq: 150.830, group: road, priority: 2}
+      - {label: RR-21, freq: 151.010, group: road, priority: 2}
+      - {label: RR-22, freq: 151.130, group: road, priority: 2}
+      - {label: RR-23, freq: 151.190, group: road, priority: 2}
+      - {label: RR-24, freq: 151.220, group: road, priority: 2}
+      - {label: RR-25, freq: 151.310, group: road, priority: 2}
+      - {label: RR-26, freq: 151.340, group: road, priority: 2}
+      - {label: RR-27, freq: 151.370, group: road, priority: 2}
+      - {label: RR-28, freq: 151.430, group: road, priority: 2}
+      - {label: RR-29, freq: 151.460, group: road, priority: 2}
+      - {label: RR-30, freq: 151.490, group: road, priority: 2}
+      - {label: RR-31, freq: 151.520, group: road, priority: 2}
+      - {label: RR-32, freq: 151.580, group: road, priority: 2}
+      - {label: RR-33, freq: 151.610, group: road, priority: 2}
+      - {label: RR-34, freq: 151.640, group: road, priority: 2}
+      - {label: RR-35, freq: 151.670, group: road, priority: 2}
+      - {label: LD-01, freq: 151.700, group: road, priority: 2}
+      - {label: LD-02, freq: 151.745, group: road, priority: 2}
+      - {label: LD-03, freq: 151.790, group: road, priority: 2}
+      - {label: LD-04, freq: 151.805, group: road, priority: 2}
+      - {label: LD-05, freq: 151.850, group: road, priority: 2}
+      - {label: LD-06, freq: 150.485, group: road, priority: 2}
+
+  - name: party
+    serial: "00000102"
+    gain: 35
+    squelch_snr: 9
+    channels:
+      # --- YOUR PARTY'S CHANNELS: fill these in -------------------------
+      # Add your 2 m repeater OUTPUT and any simplex channel, e.g.
+      #   - {label: PARTY-RPT, freq: 147.xxx, group: party, priority: 1}
+      #   - {label: PARTY-SPX, freq: 146.xxx, group: party, priority: 1}
+      # If they are more than ~2.2 MHz from the SAR channels below, the
+      # generator will say so: move SAR to a third dongle (copy this block).
+      # ------------------------------------------------------------------
+      - {label: SAR-PEPC1, freq: 148.655, group: sar, priority: 1}
+      - {label: SAR-EP1,   freq: 148.685, group: sar, priority: 1}
+      - {label: SAR-RPT,   freq: 148.750, group: sar, priority: 1}
+      - {label: SAR-STN,   freq: 149.080, group: sar, priority: 1}
+      - {label: SAR-PEP1,  freq: 149.495, group: sar, priority: 1}
+      - {label: SAR-PEP2,  freq: 149.525, group: sar, priority: 1}

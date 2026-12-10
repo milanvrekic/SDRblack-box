@@ -1,0 +1,15 @@
+[Unit]
+Description=Camp hub: bear alarm bridge
+After=network.target
+
+[Service]
+User=camphub
+WorkingDirectory=/opt/camphub
+ExecStart=/opt/camphub/venv/bin/python -m hub.mesh_bridge
+Restart=on-failure
+RestartSec=15
+RuntimeDirectory=camphub
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

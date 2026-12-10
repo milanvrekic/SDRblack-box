@@ -1,0 +1,324 @@
+"""Off-Pi tests: everything except the radio, whisper.cpp and the I2C sensor."""
+from __future__ import annotations
+
+import os
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import pytest
+import yaml
+
+from hub import alerts, config, db, gen_airband, pipeline, power, transcribe, weather
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture()
+def cfg(tmp_path, monkeypatch):
+    c = yaml.safe_load((REPO / "config" / "hub.yaml").read_text())
+    c["paths"] = {
+        "recordings": str(tmp_path / "rec"), "archive": str(tmp_path / "audio"),
+        "db": str(tmp_path / "camphub.db"), "status_dir": str(tmp_path / "run"),
+        "channels": str(REPO / "config" / "channels.yaml"),
+    }
+    c["alerts"]["ntfy_url"] = None
+    p = tmp_path / "hub.yaml"
+    p.write_text(yaml.safe_dump(c))
+    monkeypatch.setenv("CAMPHUB_CONFIG", str(p))
+    config.load.cache_clear()
+    yield c
+    config.load.cache_clear()
+
+
+def make_clip(path: Path, seconds: float, freq: int = 800):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", "-f", "lavfi",
+                    "-i", f"sine=frequency={freq}:duration={seconds}", "-ac", "1", str(path)], check=True)
+
+
+class Recorder:
+    """Captures notifications instead of posting them."""
+    def __init__(self):
+        self.sent = []
+        self.rules = None
+
+    def send(self, title, message, **kw):
+        self.sent.append((title, message, kw))
+        return True
+
+
+# ---------------------------------------------------------------- channel plan
+def test_default_plan_is_valid_and_fits():
+    plan = config.load_channels(REPO / "config" / "channels.yaml")
+    assert gen_airband.validate(plan) == []
+    text = gen_airband.render(plan, "/x")
+    assert text.count('modulation = "nfm"') == sum(len(d["channels"]) for d in plan["dongles"])
+
+
+def test_center_clear_of_dc_and_within_window():
+    freqs = [150.080, 150.965, 151.850]
+    c = gen_airband.pick_center(freqs)
+    assert all(abs(f - c) >= gen_airband.DC_GUARD_MHZ for f in freqs)
+    assert max(freqs) - c <= 1.1 and c - min(freqs) <= 1.1
+
+
+def test_plan_too_wide_is_reported():
+    plan = {"dongles": [{"name": "party", "serial": "1", "channels": [
+        {"label": "A", "freq": 146.52}, {"label": "B", "freq": 149.525}]}]}
+    probs = gen_airband.validate(plan)
+    assert probs and "another dongle" in probs[0]
+
+
+def test_duplicate_labels_and_serials():
+    plan = {"dongles": [
+        {"name": "a", "serial": "1", "channels": [{"label": "X", "freq": 150.0}]},
+        {"name": "b", "serial": "1", "channels": [{"label": "X", "freq": 151.0}]}]}
+    probs = " ".join(gen_airband.validate(plan))
+    assert "serial 1 used twice" in probs and "label X used twice" in probs
+
+
+def test_label_with_underscore_rejected():
+    plan = {"dongles": [{"name": "a", "serial": "1", "channels": [{"label": "RR_1", "freq": 150.0}]}]}
+    assert any("underscore" in p for p in gen_airband.validate(plan))
+
+
+# ---------------------------------------------------------------- text
+@pytest.mark.parametrize("raw,clean", [
+    ("[BLANK_AUDIO]", ""),
+    (" Thank you. ", ""),
+    ("Loaded at 23 k (static) coming down", "Loaded at 23 k coming down"),
+    ("Copy. Copy. Copy. Copy.", "Copy. Copy."),
+])
+def test_clean_text(raw, clean):
+    assert transcribe.clean_text(raw) == clean
+
+
+@pytest.mark.parametrize("text,km", [
+    ("loaded at 23 k on RR-12", 23), ("km 7 empty", 7), ("at kilometre 45 now", 45),
+    ("ok 23 copy", None), ("12 kilometers up", 12), ("RR-12 clear", None),
+])
+def test_extract_km(text, km):
+    assert transcribe.extract_km(text) == km
+
+
+# ---------------------------------------------------------------- alert rules
+def test_rules():
+    r = alerts.Rules({"always_alert_groups": ["sar"],
+                      "keywords": {"any": ["mayday", "need help"], "party": ["down"]},
+                      "road_km_watch": [{"label": "RR-12", "min": 18, "max": 30}]})
+    assert r.reasons(label="SAR-RPT", grp="sar", text="", km=None) == ["SAR traffic"]
+    assert r.reasons(label="P", grp="party", text="Elk down by the creek", km=None) == ["keyword: down"]
+    assert r.reasons(label="RR-12", grp="road", text="we need  help here", km=None) == ["keyword: need help"]
+    assert r.reasons(label="RR-12", grp="road", text="downhill loaded 22 k", km=22) == ["km 22 near camp"]
+    assert r.reasons(label="RR-07", grp="road", text="loaded 22 k", km=22) == []
+    assert r.reasons(label="X", grp="road", text="sundown", km=None) == []
+
+
+def test_notifier_dedupes_and_never_blocks():
+    n = alerts.Notifier("http://127.0.0.1:9/never", dedupe_seconds=60)
+    t0 = time.time()
+    assert n.send("a", "b") is True
+    assert n.send("a", "b") is False
+    assert time.time() - t0 < 0.5
+
+
+# ---------------------------------------------------------------- database
+def test_db_fts_and_edits(tmp_path):
+    c = db.connect(tmp_path / "x.db")
+    cid = db.add_call(c, ts=1, label="RR-12", grp="road", freq=150.5, priority=2, path="/a.mp3", duration=3)
+    assert db.add_call(c, ts=1, label="RR-12", grp="road", freq=150.5, priority=2, path="/a.mp3", duration=3) is None
+    db.set_result(c, cid, status="done", text="loaded logging truck at 23 k")
+    q = db.fts_query('logg "truck')
+    hits = c.execute("SELECT rowid FROM calls_fts WHERE calls_fts MATCH ?", (q,)).fetchall()
+    assert [h[0] for h in hits] == [cid]
+    c.execute("UPDATE calls SET text='empty' WHERE id=?", (cid,)); c.commit()
+    assert not c.execute("SELECT rowid FROM calls_fts WHERE calls_fts MATCH 'truck'").fetchall()
+
+
+def test_queue_order(tmp_path):
+    c = db.connect(tmp_path / "x.db")
+    old_road = db.add_call(c, ts=1, label="RR", grp="road", freq=1, priority=2, path="/1", duration=1)
+    new_road = db.add_call(c, ts=5, label="RR", grp="road", freq=1, priority=2, path="/2", duration=1)
+    party = db.add_call(c, ts=2, label="P", grp="party", freq=1, priority=1, path="/3", duration=1)
+    order = []
+    while (r := db.next_pending(c)) is not None:
+        order.append(r["id"]); db.set_result(c, r["id"], status="done")
+    assert order == [party, new_road, old_road]
+
+
+# ---------------------------------------------------------------- pipeline
+def test_parse_name():
+    label, ts = pipeline.parse_name(Path("RR-12_20261210_223015.mp3"))
+    assert label == "RR-12" and ts == 1796941815.0
+    assert pipeline.parse_name(Path("weird.mp3"))[1] is None
+
+
+def test_intake_files_waits_for_settle_and_skips_tmp(cfg, tmp_path):
+    rec = Path(cfg["paths"]["recordings"])
+    make_clip(rec / "RR-12_20261210_223015.mp3", 2)
+    (rec / "RR-13_20261210_223016.mp3.tmp").write_bytes(b"x" * 10)
+    it = pipeline.Intake(cfg, Recorder(), alerts.Rules(cfg["alerts"]))
+    later = time.time() + 10
+    assert it.ready_files(later) == []                 # first sighting: not stable yet
+    got = it.ready_files(later)
+    assert [p.name for p in got] == ["RR-12_20261210_223015.mp3"]
+
+
+def test_intake_end_to_end(cfg):
+    rec = Path(cfg["paths"]["recordings"])
+    make_clip(rec / "SAR-RPT_20261210_223015.mp3", 3)
+    make_clip(rec / "RR-12_20261210_223020.mp3", 0.3)   # key-up, dropped
+    notes = Recorder()
+    it = pipeline.Intake(cfg, notes, alerts.Rules(cfg["alerts"]))
+    conn = db.connect(cfg["paths"]["db"])
+    for f in sorted(rec.iterdir()):
+        it.handle(conn, f)
+    rows = conn.execute("SELECT * FROM calls").fetchall()
+    assert len(rows) == 1 and rows[0]["grp"] == "sar" and rows[0]["priority"] == 1
+    assert Path(rows[0]["path"]).exists() and "2026-12-10" in rows[0]["path"]
+    assert not any(rec.iterdir())
+    assert notes.sent and "SAR" in notes.sent[0][1]
+
+
+def test_intake_crash_between_log_and_move_is_safe(cfg):
+    rec = Path(cfg["paths"]["recordings"])
+    src = rec / "RR-12_20261210_223015.mp3"
+    make_clip(src, 2)
+    it = pipeline.Intake(cfg, Recorder(), alerts.Rules(cfg["alerts"]))
+    conn = db.connect(cfg["paths"]["db"])
+    # Simulate: logged, then power cut before the move.
+    label, ts = pipeline.parse_name(src)
+    dest = Path(cfg["paths"]["archive"]) / "2026-12-10" / src.name
+    db.add_call(conn, ts=ts, label=label, grp="road", freq=150.5, priority=2, path=dest, duration=2)
+    it.handle(conn, src)                                   # after reboot
+    assert conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0] == 1
+    assert dest.exists() and not src.exists()
+
+
+class FakeTr:
+    def __init__(self, text="Elk down at 23 k, need help", fail=False):
+        self.text, self.fail, self.calls = text, fail, []
+
+    def available(self, big=False):
+        return True
+
+    def run(self, path, big=False):
+        self.calls.append((path, big))
+        if self.fail:
+            raise RuntimeError("boom")
+        return "done", self.text, "ggml-small.en.bin" if big else "ggml-base.en.bin"
+
+
+def _queued(cfg, label="PARTY", grp="party", prio=1, ts=10):
+    conn = db.connect(cfg["paths"]["db"])
+    p = Path(cfg["paths"]["archive"]) / f"{label}_{ts}.mp3"
+    make_clip(p, 1)
+    cid = db.add_call(conn, ts=ts, label=label, grp=grp, freq=1, priority=prio, path=p, duration=1)
+    return conn, cid
+
+
+def test_worker_transcribes_and_alerts(cfg):
+    conn, cid = _queued(cfg)
+    notes = Recorder()
+    w = pipeline.Worker(cfg, notes, alerts.Rules(cfg["alerts"]), transcriber=FakeTr())
+    assert w.step(conn) is True and w.step(conn) is False
+    r = conn.execute("SELECT * FROM calls WHERE id=?", (cid,)).fetchone()
+    assert r["status"] == "done" and r["km"] == 23
+    assert notes.sent and "down" in notes.sent[0][0]
+    assert conn.execute("SELECT COUNT(*) FROM events WHERE kind='alert'").fetchone()[0] == 1
+
+
+def test_worker_battery_saver_only_does_priority_1(cfg):
+    conn, road = _queued(cfg, "RR-12", "road", 2, ts=20)
+    pipeline.write_status(cfg["paths"]["status_dir"], "power", {"volts": 11.9})
+    w = pipeline.Worker(cfg, Recorder(), alerts.Rules(cfg["alerts"]), transcriber=FakeTr())
+    assert w.step(conn) is False
+    _, party = _queued(cfg, "PARTY", "party", 1, ts=5)
+    assert w.step(conn) is True
+    st = {r["id"]: r["status"] for r in conn.execute("SELECT id,status FROM calls")}
+    assert st == {road: "pending", party: "done"}
+
+
+def test_worker_error_does_not_stall_queue(cfg):
+    conn, a = _queued(cfg, ts=1)
+    w = pipeline.Worker(cfg, Recorder(), alerts.Rules(cfg["alerts"]), transcriber=FakeTr(fail=True))
+    assert w.step(conn) is True
+    assert conn.execute("SELECT status FROM calls WHERE id=?", (a,)).fetchone()[0] == "error"
+
+
+def test_prune_keeps_recent_days(cfg):
+    it = pipeline.Intake(cfg, Recorder(), alerts.Rules(cfg["alerts"]))
+    arch = Path(cfg["paths"]["archive"])
+    for d in ("2020-01-01", "2099-01-01", "short"):
+        (arch / d).mkdir(parents=True)
+    assert it.prune() == 1
+    assert sorted(p.name for p in arch.iterdir()) == ["2099-01-01", "short"]
+
+
+# ---------------------------------------------------------------- web
+def test_web_api(cfg):
+    from fastapi.testclient import TestClient
+    from hub import web
+    web._local.__dict__.clear()
+    conn, cid = _queued(cfg, "RR-12", "road", 2, ts=1796941815)
+    db.set_result(conn, cid, status="done", text="loaded at 23 k")
+    client = TestClient(web.app)
+    assert client.get("/").status_code == 200
+    assert [c["id"] for c in client.get("/api/calls", params={"q": "load"}).json()] == [cid]
+    assert client.get("/api/calls", params={"q": 'AND OR "('}).status_code == 200   # hostile input
+    assert client.get(f"/audio/{cid}").status_code == 200
+    r = client.post(f"/api/calls/{cid}", json={"text": "loaded at 24 k", "starred": True}).json()
+    assert r["text"] == "loaded at 24 k" and r["starred"] == 1 and r["text_orig"] == "loaded at 23 k"
+    assert client.post(f"/api/calls/{cid}/retranscribe").json() == {"ok": True}
+    s = client.get("/api/status").json()
+    assert "RR-12" in s["channels"]
+    z = client.get("/api/export/2026-12-10.zip")
+    assert z.status_code == 200 and z.content[:2] == b"PK"
+    assert client.get("/api/export/../../etc.zip").status_code in (400, 404)
+    assert client.get("/api/updated", params={"since": 0}).json()["calls"]
+
+
+# ---------------------------------------------------------------- power
+def test_ina219_conversion():
+    # 12.8 V -> 3200 counts of 4 mV -> register value 3200 << 3
+    raw = (3200 << 3).to_bytes(2, "big")
+    assert power.bus_volts(raw) == pytest.approx(12.8)
+
+
+def test_power_monitor(tmp_path):
+    conn = db.connect(tmp_path / "x.db")
+    off = []
+    m = power.Monitor({"power": {"warn_volts": 12.2, "shutdown_volts": 12.0, "shutdown_after_seconds": 60}},
+                      conn, Recorder(), shutdown=lambda: off.append(1))
+    m_sleep = power.time.sleep
+    power.time.sleep = lambda s: None
+    try:
+        assert m.update(12.8, now=0) == "ok"
+        assert m.update(12.1, now=1) == "warn"
+        assert m.update(12.1, now=2) == "ok"            # warned once only
+        assert m.update(11.9, now=10) == "low"
+        assert m.update(12.05, now=20) == "ok"          # recovered: timer resets
+        assert m.update(11.9, now=30) == "low"
+        assert m.update(11.9, now=95) == "shutdown" and off == [1]
+    finally:
+        power.time.sleep = m_sleep
+
+
+# ---------------------------------------------------------------- weather
+def test_weather_dedupe(tmp_path, monkeypatch):
+    conn = db.connect(tmp_path / "x.db")
+    feats = [
+        {"id": "a1", "properties": {"alert_name_en": "Snowfall warning", "feature_name_en": "Cariboo",
+                                     "publication_datetime": "2026-12-10T10:00Z", "alert_text_en": "15 cm"}},
+        {"id": "a2", "properties": {"alert_name_en": "Snowfall warning", "feature_name_en": "Chilcotin",
+                                     "publication_datetime": "2026-12-10T10:00Z"}},
+    ]
+    monkeypatch.setattr(weather, "fetch", lambda url, bbox: feats)
+    notes = Recorder()
+    w = {"url": "x", "bbox": [0, 0, 1, 1]}
+    assert weather.check(conn, notes, w) == 2
+    assert weather.check(conn, notes, w) == 0
+    feats[0]["properties"]["publication_datetime"] = "2026-12-11T10:00Z"   # re-issued
+    assert weather.check(conn, notes, w) == 1

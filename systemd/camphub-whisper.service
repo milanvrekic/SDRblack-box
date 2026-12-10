@@ -1,0 +1,14 @@
+[Unit]
+Description=Camp hub: whisper.cpp server (keeps base.en loaded)
+
+[Service]
+User=camphub
+ExecStart=/opt/whisper.cpp/build/bin/whisper-server --host 127.0.0.1 --port 8178 \
+  -m /opt/whisper.cpp/models/ggml-base.en.bin -t 3 -l en -nt \
+  --vad -vm /opt/whisper.cpp/models/ggml-silero-v5.1.2.bin
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target
