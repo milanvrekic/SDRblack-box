@@ -70,9 +70,9 @@ python3 -m venv "$APP/venv"
 "$APP/venv/bin/pip" install --upgrade pip
 "$APP/venv/bin/pip" install -r "$APP/requirements.txt"
 
-step "Recorder config from channels.yaml"
-( cd "$APP" && CAMPHUB_CONFIG="$ETC/hub.yaml" "$APP/venv/bin/python" -m hub.gen_airband -o "$ETC/rtl_airband.conf" ) \
-  || echo "!! Fix $ETC/channels.yaml, then: cd $APP && sudo venv/bin/python -m hub.gen_airband -o $ETC/rtl_airband.conf"
+step "Check the channel plan"
+( cd "$APP" && CAMPHUB_CONFIG="$ETC/hub.yaml" "$APP/venv/bin/python" -m hub.gen_airband -o /tmp/camphub-check.conf ) \
+  || echo "!! Fix $ETC/channels.yaml; the recorder picks up the fix within a minute"
 
 step "ntfy push server (local, works without internet)"
 if ! command -v ntfy >/dev/null; then
@@ -124,6 +124,27 @@ polkit.addRule(function(action, subject) {
 });
 POL
 
+step "Power savings"
+# Bluetooth off; LEDs off (tiny saving, but no glow in the tent). If the LED
+# lines do nothing on your board revision they are harmless.
+BT_OVERLAY=disable-bt
+grep -q "Raspberry Pi 5" /proc/device-tree/model 2>/dev/null && BT_OVERLAY=disable-bt-pi5
+for line in "dtoverlay=$BT_OVERLAY" "dtparam=act_led_trigger=none" "dtparam=act_led_activelow=off" \
+            "dtparam=pwr_led_trigger=default-on" "dtparam=pwr_led_activelow=off"; do
+  grep -qx "$line" "$CFG" || echo "$line" >> "$CFG"
+done
+for s in bluetooth hciuart ModemManager triggerhappy cups; do
+  systemctl disable --now "$s" 2>/dev/null || true
+done
+# Schedules in channels.yaml and hub.yaml use Pi local time. Only set the
+# zone if asked (CAMPHUB_TZ=...) or if it is still the image default (UTC).
+CUR_TZ=$(timedatectl show -p Timezone --value 2>/dev/null || echo "")
+if [ -n "${CAMPHUB_TZ:-}" ]; then
+  timedatectl set-timezone "$CAMPHUB_TZ" || true
+elif [ -z "$CUR_TZ" ] || [ "$CUR_TZ" = "UTC" ] || [ "$CUR_TZ" = "Etc/UTC" ]; then
+  timedatectl set-timezone America/Vancouver || true
+fi
+
 step "Hostname and hotspot"
 OLD_HOST=$(hostname)
 hostnamectl set-hostname camphub
@@ -137,9 +158,12 @@ if [ -n "$HOTSPOT_PASS" ]; then
 fi
 
 step "Services"
+# v1 ran rtl_airband directly; the recorder service now runs it on a schedule.
+systemctl disable --now camphub-airband 2>/dev/null || true
+rm -f /etc/systemd/system/camphub-airband.service
 cp "$APP"/systemd/*.service "$APP"/systemd/*.timer /etc/systemd/system/
 systemctl daemon-reload
-for s in airband whisper pipeline web mesh weather power; do systemctl enable "camphub-$s"; systemctl restart "camphub-$s" || true; done
+for s in recorder whisper pipeline web mesh weather power; do systemctl enable "camphub-$s"; systemctl restart "camphub-$s" || true; done
 systemctl enable --now camphub-backup.timer
 
 echo

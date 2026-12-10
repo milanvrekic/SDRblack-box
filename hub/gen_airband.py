@@ -1,52 +1,91 @@
 """Generate the RTLSDR-Airband config from channels.yaml.
 
-Checks that every dongle's channels fit in one RTL-SDR window and keeps the
-centre frequency away from the dongle's DC spike.
+For each dongle it picks the LOWEST sample rate whose window still holds all
+its channels (less USB traffic and CPU = less battery), and a centre
+frequency clear of the dongle's DC spike.
 
-    python -m hub.gen_airband                 # print config
+    python -m hub.gen_airband                 # print config (all dongles)
     python -m hub.gen_airband -o /etc/camphub/rtl_airband.conf
 """
 from __future__ import annotations
 
 import argparse
+import re
 import sys
+from datetime import time as dtime
 
 from . import config
 
-SAMPLE_RATE_MHZ = 2.4
-# Usable span: keep channels out of the outer ~0.1 MHz on each side, where
-# the RTL-SDR's anti-alias filter rolls off.
-MAX_SPAN_MHZ = 2.2
+# RTL-SDR rates that are whole multiples of Airband's 16 kHz NFM audio rate,
+# lowest first. Lower rate = less CPU for the recorder.
+SAMPLE_RATES_MHZ = (1.024, 1.536, 2.048, 2.4)
+# Channels may sit up to 90% of the way to the window edge (RTLSDR-Airband's
+# own warning threshold): 2.16 MHz at 2.4 MS/s.
+USABLE_FRACTION = 0.90
 DC_GUARD_MHZ = 0.025
 # RTLSDR-Airband drops transmissions shorter than this at the source (key-ups).
 DROP_SHORTER_THAN_S = 0.5
+HOURS_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})\s*$")
 
 
 class PlanError(ValueError):
     pass
 
 
-def pick_center(freqs: list[float]) -> float:
-    """Centre of the window, nudged off any channel so the DC spike is clear."""
+def max_span(rate: float) -> float:
+    return rate * USABLE_FRACTION
+
+
+def plan_window(freqs: list[float]) -> tuple[float, float]:
+    """(sample_rate_MHz, centre_MHz) using the lowest rate that fits."""
     lo, hi = min(freqs), max(freqs)
     span = hi - lo
-    if span > MAX_SPAN_MHZ:
-        raise PlanError(
-            f"channels span {span:.3f} MHz ({lo:.3f} to {hi:.3f}); one dongle covers "
-            f"at most {MAX_SPAN_MHZ} MHz. Move some channels to another dongle."
-        )
-    slack = (MAX_SPAN_MHZ - span) / 2
-    mid = round((lo + hi) / 2, 4)
-    candidates = [mid]
-    step = 0.005
-    k = 1
-    while k * step <= slack:
-        candidates += [round(mid + k * step, 4), round(mid - k * step, 4)]
-        k += 1
-    for c in candidates:
-        if all(abs(f - c) >= DC_GUARD_MHZ for f in freqs):
-            return c
-    raise PlanError("could not find a centre frequency clear of every channel")
+    for rate in SAMPLE_RATES_MHZ:
+        half = max_span(rate) / 2
+        if span > 2 * half:
+            continue
+        mid = round((lo + hi) / 2, 4)
+        slack = half - span / 2
+        candidates, k = [mid], 1
+        while k * 0.005 <= slack:
+            candidates += [round(mid + k * 0.005, 4), round(mid - k * 0.005, 4)]
+            k += 1
+        for c in candidates:
+            if all(DC_GUARD_MHZ <= abs(f - c) <= half for f in freqs):
+                return rate, c
+    biggest = max_span(SAMPLE_RATES_MHZ[-1])
+    raise PlanError(
+        f"channels span {span:.3f} MHz ({lo:.3f} to {hi:.3f}); one dongle covers "
+        f"at most {biggest:.2f} MHz. Move some channels to another dongle."
+    )
+
+
+def pick_center(freqs: list[float]) -> float:
+    return plan_window(freqs)[1]
+
+
+def parse_hours(text: str | None) -> tuple[dtime, dtime] | None:
+    """'05:00-21:30' -> (start, end). None/'' = always on. May wrap midnight."""
+    if not text:
+        return None
+    m = HOURS_RE.match(str(text))
+    if not m:
+        raise PlanError(f"hours '{text}' must look like 05:00-21:00")
+    h1, m1, h2, m2 = map(int, m.groups())
+    if not (h1 < 24 and h2 < 24 and m1 < 60 and m2 < 60):
+        raise PlanError(f"hours '{text}' is not a valid time range")
+    return dtime(h1, m1), dtime(h2, m2)
+
+
+def in_hours(hours: tuple[dtime, dtime] | None, now: dtime) -> bool:
+    if hours is None:
+        return True
+    start, end = hours
+    if start == end:
+        return True
+    if start < end:
+        return start <= now < end
+    return now >= start or now < end  # wraps midnight, e.g. 22:00-06:00
 
 
 def validate(plan: dict) -> list[str]:
@@ -64,6 +103,10 @@ def validate(plan: dict) -> list[str]:
         if serial in serials:
             problems.append(f"dongle '{name}': serial {serial} used twice")
         serials.add(serial)
+        try:
+            parse_hours(d.get("hours"))
+        except PlanError as e:
+            problems.append(f"dongle '{name}': {e}")
         for ch in chans:
             if "_" in ch["label"] or not ch["label"].strip():
                 problems.append(f"label '{ch['label']}': use letters, digits and '-', no underscore")
@@ -72,30 +115,37 @@ def validate(plan: dict) -> list[str]:
             labels.add(ch["label"])
             if not 24 <= float(ch["freq"]) <= 1766:
                 problems.append(f"{ch['label']}: {ch['freq']} MHz is outside RTL-SDR range")
-        freqs = [float(c["freq"]) for c in chans]
         try:
-            pick_center(freqs)
+            plan_window([float(c["freq"]) for c in chans])
         except PlanError as e:
             problems.append(f"dongle '{name}': {e}")
     return problems
 
 
-def render(plan: dict, rec_dir: str) -> str:
+def active_dongles(plan: dict, now: dtime) -> list[dict]:
+    return [d for d in plan.get("dongles", []) if in_hours(parse_hours(d.get("hours")), now)]
+
+
+def render(plan: dict, rec_dir: str, now: dtime | None = None) -> str:
+    """Config for all dongles, or only those scheduled on at `now`."""
     problems = validate(plan)
     if problems:
         raise PlanError("; ".join(problems))
+    dongles = plan["dongles"] if now is None else active_dongles(plan, now)
+    if not dongles:
+        raise PlanError("no dongle is scheduled on at this time")
     out = [
         "# Generated by hub.gen_airband from channels.yaml. Do not edit by hand.",
         "localtime = false;  # file names in UTC",
-        "multiple_demod_threads = true;   # use all four Pi 5 cores",
+        "multiple_demod_threads = true;   # spread work over the Pi 5 cores",
         "multiple_output_threads = true;",
         f"split_tx_drop_shorter_than = {DROP_SHORTER_THAN_S};",
         "devices: (",
     ]
     dev_blocks = []
-    for d in plan["dongles"]:
+    for d in dongles:
         chans = d["channels"]
-        center = pick_center([float(c["freq"]) for c in chans])
+        rate, center = plan_window([float(c["freq"]) for c in chans])
         ch_blocks = []
         for ch in sorted(chans, key=lambda c: float(c["freq"])):
             ch_blocks.append(
@@ -120,7 +170,7 @@ def render(plan: dict, rec_dir: str) -> str:
             f'    serial = "{d["serial"]}";\n'
             f"    gain = {float(d.get('gain', 35)):.1f};\n"
             f"    centerfreq = {center:.4f};\n"
-            f"    sample_rate = {SAMPLE_RATE_MHZ};\n"
+            f"    sample_rate = {rate};\n"
             "    correction = 0;\n"
             '    mode = "multichannel";\n'
             "    channels: (\n" + ",\n".join(ch_blocks) + "\n    );\n"
@@ -129,6 +179,15 @@ def render(plan: dict, rec_dir: str) -> str:
     out.append(",\n".join(dev_blocks))
     out.append(");")
     return "\n".join(out) + "\n"
+
+
+def summary(plan: dict) -> str:
+    lines = []
+    for d in plan["dongles"]:
+        rate, c = plan_window([float(x["freq"]) for x in d["channels"]])
+        hrs = d.get("hours") or "always on"
+        lines.append(f"{d['name']}: {len(d['channels'])} channels, {rate} MS/s centred {c:.4f} MHz, {hrs}")
+    return "\n".join(lines)
 
 
 def main(argv=None) -> int:
@@ -146,9 +205,7 @@ def main(argv=None) -> int:
     if args.output:
         with open(args.output, "w") as f:
             f.write(text)
-        for d in plan["dongles"]:
-            c = pick_center([float(x["freq"]) for x in d["channels"]])
-            print(f"{d['name']}: {len(d['channels'])} channels, centre {c:.4f} MHz")
+        print(summary(plan))
     else:
         sys.stdout.write(text)
     return 0

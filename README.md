@@ -61,16 +61,17 @@ updates the code and leaves your settings in `/etc/camphub` alone.
 ## Set your channels
 
 Edit `/etc/camphub/channels.yaml` and add your party's frequencies under the
-`party` dongle. Then rebuild the recorder config:
+`party` dongle. The recorder picks up the change within a minute. To check
+the plan first:
 
 ```bash
-cd /opt/camphub && sudo -u camphub venv/bin/python -m hub.gen_airband -o /etc/camphub/rtl_airband.conf
-sudo systemctl restart camphub-airband
+cd /opt/camphub && venv/bin/python -m hub.gen_airband -o /tmp/check.conf
 ```
 
-The generator checks that each dongle's channels fit in one 2.2 MHz window.
-If your 2 m frequencies are too far from the SAR channels, it tells you.
-In that case, copy the dongle block and move SAR to a third dongle.
+The check confirms that each dongle's channels fit in one window, which is
+at most about 2.1 MHz. It also picks the lowest sample rate that holds them.
+If your 2 m frequencies are too far from the SAR channels, it says so. In
+that case, copy the dongle block and move SAR to a third dongle.
 
 Other settings are in `/etc/camphub/hub.yaml`: alert keywords, the km range
 near camp for road calls, the weather area, and battery limits. Restart the
@@ -98,7 +99,7 @@ services after changing it: `sudo systemctl restart 'camphub-*'`.
 
 | Service | What it does |
 | --- | --- |
-| `camphub-airband` | RTLSDR-Airband: records each transmission to its own file |
+| `camphub-recorder` | runs RTLSDR-Airband with the dongles scheduled on now; each transmission becomes its own file |
 | `camphub-whisper` | whisper.cpp server with base.en and Silero VAD, kept in memory |
 | `camphub-pipeline` | files clips, transcribes them (party/SAR first), runs alerts |
 | `camphub-web` | phone page on port 80 |
@@ -122,11 +123,31 @@ Logs: `journalctl -u camphub-pipeline -f`.
 - **The disk fills up:** audio older than 60 days is deleted
   (`recorder.keep_days`), but the transcripts are kept.
 
+## Battery savings
+
+These are on by default and bring the average draw from about 6.5 W down to
+roughly 4.5 W. The figures are estimates, so measure your own build with a
+USB power meter.
+
+| Saving | Setting | Approx. |
+| --- | --- | --- |
+| Road dongle off at night (trucks mostly run by day) | `hours: "05:00-21:00"` on the dongle in `channels.yaml` | 0.7 W average |
+| Lowest sample rate each window allows (road 2.048, SAR 1.024 MS/s instead of 2.4) | automatic in `hub.gen_airband` | 0.3 to 0.5 W |
+| Road calls held for transcription overnight (same 21:00 to 05:00 window, so normally none are waiting) | `transcribe.defer_hours` in `hub.yaml` | small; matters if you keep the road dongle on 24 h |
+| Bluetooth and unused services off, LEDs off | `setup.sh` | about 0.3 W |
+| An efficient 12 V to 5 V converter (around 95%, not a cheap PD trigger at around 85%) | parts choice | about 0.5 W |
+
+Party and SAR channels are never scheduled off or deferred. Deferred road calls
+are recorded and listed straight away, marked "transcribing...", and get
+their text in the morning. Their keyword alerts (for example "mayday") fire
+only once they are transcribed, so keep `defer_hours` inside the road
+dongle's off hours.
+
 ## Tuning on first use
 
 Do this at home or near a busy road before your first trip:
 
-1. Watch `journalctl -u camphub-airband -f` and the feed while a truck calls.
+1. Watch `journalctl -u camphub-recorder -f` and the feed while a truck calls.
 2. If static is being recorded, raise `squelch_snr` for that dongle. If weak
    calls are missed, lower it.
 3. If audio distorts when trucks are close, lower `gain` (try 25 to 30).

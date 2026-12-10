@@ -155,7 +155,7 @@ async function loadStatus() {
     const p = s.power || {}, q = s.pipeline || {}, m = s.mesh || {};
     const v = p.volts != null ? `<b class="${p.volts < 12.2 ? "bad" : ""}">${p.volts.toFixed(2)} V</b>` : "<b>no battery sensor</b>";
     const last = s.last_call ? `${esc(s.last_call.label)} ${fmt(s.last_call.ts)}` : "none";
-    $("#status").innerHTML = `<span>Battery ${v}</span><span>Queue <b>${q.queue ?? "?"}</b>${q.battery_saver ? " (saver)" : ""}</span>
+    $("#status").innerHTML = `<span>Battery ${v}</span><span>Queue <b>${q.queue ?? "?"}</b>${q.battery_low ? " (low battery: road calls wait)" : q.night_defer ? " (night: road calls wait)" : ""}</span>
       <span>Disk <b>${s.disk_free_gb} GB</b></span><span>CPU <b>${s.cpu_temp_c ? s.cpu_temp_c.toFixed(0) + " C" : "?"}</b></span>
       <span>Alarm link <b class="${m.connected ? "" : "bad"}">${m.connected ? "ok" : "off"}</b></span><span>Last call <b>${last}</b></span>
       <span>24 h: <b>${Object.entries(s.calls_24h || {}).map(([g, n]) => `${esc(g)} ${n}`).join(", ") || "no calls"}</b></span>`;

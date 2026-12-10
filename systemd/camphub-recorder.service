@@ -1,0 +1,17 @@
+[Unit]
+Description=Camp hub: RTLSDR-Airband recorder, run on the channels.yaml schedule
+After=local-fs.target
+
+[Service]
+User=camphub
+WorkingDirectory=/opt/camphub
+ExecStart=/opt/camphub/venv/bin/python -m hub.recorder
+KillMode=mixed
+Restart=always
+RestartSec=5
+Nice=-5
+RuntimeDirectory=camphub
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target
