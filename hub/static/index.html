@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camp radio hub</title>
+<style>
+  /* Dark, low-glare colours for use in a tent at night. */
+  :root { --bg:#111; --card:#1c1c1c; --ink:#e6e6e6; --dim:#8a8a8a; --line:#2c2c2c;
+          --party:#4fa3ff; --sar:#ff5a4f; --road:#d9a640; --other:#9a9a9a; --alarm:#ff5a4f; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.4 system-ui, sans-serif; }
+  header { position:sticky; top:0; background:#0b0b0b; border-bottom:1px solid var(--line); padding:8px 10px; z-index:2; }
+  #status { font-size:12px; color:var(--dim); display:flex; flex-wrap:wrap; gap:4px 12px; }
+  #status b { color:var(--ink); font-weight:600; }
+  #status .bad { color:var(--sar); }
+  nav { display:flex; gap:6px; margin-top:8px; }
+  nav button, .btn { background:var(--card); color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:6px 10px; font-size:14px; }
+  nav button.on { border-color:var(--ink); }
+  #searchbar { display:none; gap:6px; margin-top:8px; }
+  #searchbar input, #searchbar select { flex:1; background:var(--card); color:var(--ink); border:1px solid var(--line); border-radius:6px; padding:6px; font-size:15px; }
+  main { padding:8px 10px 60px; }
+  .item { background:var(--card); border-left:4px solid var(--other); border-radius:6px; padding:8px 10px; margin-bottom:8px; }
+  .item.party { border-color:var(--party); } .item.sar { border-color:var(--sar); } .item.road { border-color:var(--road); }
+  .item.alarm, .item.alert { border-color:var(--alarm); } .item.weather { border-color:var(--road); }
+  .meta { font-size:12px; color:var(--dim); display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .meta .lab { color:var(--ink); font-weight:600; }
+  .text { margin:4px 0; white-space:pre-wrap; }
+  .text.none { color:var(--dim); font-style:italic; }
+  .acts { display:flex; gap:6px; margin-top:4px; }
+  .acts .btn { padding:3px 8px; font-size:13px; }
+  audio { width:100%; height:32px; margin-top:4px; }
+  .star.on { color:#ffd54a; }
+  #more { width:100%; margin-top:6px; }
+  .empty { color:var(--dim); text-align:center; padding:30px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div id="status">Loading...</div>
+  <nav>
+    <button data-tab="feed" class="on">Feed</button>
+    <button data-tab="alerts">Alerts</button>
+    <button data-tab="search">Search</button>
+    <button data-tab="starred">Starred</button>
+  </nav>
+  <div id="searchbar">
+    <input id="q" type="search" placeholder="Search words, e.g. loaded 23" autocomplete="off">
+    <select id="chan"><option value="">All channels</option></select>
+  </div>
+</header>
+<main id="list"></main>
+
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const fmt = ts => new Date(ts * 1000).toLocaleString([], {month:"short", day:"numeric", hour:"2-digit", minute:"2-digit", second:"2-digit"});
+const api = async (url, opts) => { const r = await fetch(url, opts); if (!r.ok) throw new Error(r.status); return r.json(); };
+
+let tab = "feed", calls = new Map(), lastId = 0, lastEventId = 0, since = 0, oldestTs = 0;
+
+function callHtml(c) {
+  const status = c.status === "pending" ? "transcribing..." : c.status === "no_speech" ? "no clear speech" :
+                 c.status === "skipped" ? "not transcribed" : c.status === "error" ? "transcription failed" : "";
+  const text = c.text ? `<div class="text">${esc(c.text)}</div>` : `<div class="text none">${status}</div>`;
+  return `<div class="item ${esc(c.grp)}" id="c${c.id}">
+    <div class="meta"><span class="lab">${esc(c.label)}</span><span>${fmt(c.ts)}</span>
+      <span>${c.duration ? c.duration.toFixed(1) + " s" : ""}</span>${c.km != null ? `<span>km ${c.km}</span>` : ""}
+      ${c.model ? `<span>${esc(c.model.replace("ggml-","").replace(".bin",""))}</span>` : ""}</div>
+    ${text}
+    <div class="acts">
+      ${c.has_audio ? `<button class="btn" onclick="play(${c.id})">Play</button>` : `<span class="meta">audio pruned</span>`}
+      <button class="btn star ${c.starred ? "on" : ""}" onclick="star(${c.id})">&#9733;</button>
+      <button class="btn" onclick="editText(${c.id})">Edit</button>
+      ${c.has_audio ? `<button class="btn" onclick="retx(${c.id})">Better</button>` : ""}
+    </div><div id="a${c.id}"></div></div>`;
+}
+
+function eventHtml(e) {
+  return `<div class="item ${esc(e.kind)}"><div class="meta"><span class="lab">${esc(e.kind.toUpperCase())}</span>
+    <span>${fmt(e.ts)}</span><span>${esc(e.source || "")}</span></div><div class="text">${esc(e.message)}</div></div>`;
+}
+
+function play(id) {
+  const box = $("#a" + id);
+  box.innerHTML = `<audio controls autoplay src="/audio/${id}"></audio>`;
+}
+async function star(id) {
+  const c = calls.get(id); const r = await api(`/api/calls/${id}`, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({starred:!c.starred})});
+  upsert(r, true);
+}
+async function editText(id) {
+  const c = calls.get(id); const t = window.prompt("Correct the transcript", c.text || "");
+  if (t === null) return;
+  const r = await api(`/api/calls/${id}`, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({text:t})});
+  upsert(r, true);
+}
+async function retx(id) {
+  await api(`/api/calls/${id}/retranscribe`, {method:"POST"});
+  const c = calls.get(id); c.status = "pending"; upsert(c, true);
+}
+
+function upsert(c, replace) {
+  calls.set(c.id, c);
+  const el = $("#c" + c.id);
+  if (el && replace) el.outerHTML = callHtml(c);
+}
+
+async function loadFeed(reset) {
+  const list = $("#list");
+  if (reset) { list.innerHTML = ""; calls.clear(); oldestTs = 0; }
+  let url = "/api/calls?limit=50";
+  if (tab === "search") url += `&q=${encodeURIComponent($("#q").value)}&label=${encodeURIComponent($("#chan").value)}`;
+  if (tab === "starred") url += "&starred=true";
+  if (oldestTs) url += `&before_ts=${oldestTs}`;
+  const rows = await api(url);
+  $("#more")?.remove();
+  if (reset && !rows.length) { list.innerHTML = `<div class="empty">Nothing yet.</div>`; return; }
+  for (const c of rows) {
+    calls.set(c.id, c); list.insertAdjacentHTML("beforeend", callHtml(c));
+    lastId = Math.max(lastId, c.id); oldestTs = c.ts;
+  }
+  if (rows.length === 50) list.insertAdjacentHTML("beforeend", `<button id="more" class="btn" onclick="loadFeed(false)">Older</button>`);
+}
+
+async function loadAlerts() {
+  const rows = await api("/api/events?limit=200");
+  $("#list").innerHTML = rows.length ? rows.map(eventHtml).join("") : `<div class="empty">No alerts, alarms or weather warnings.</div>`;
+  if (rows.length) lastEventId = Math.max(lastEventId, rows[0].id);
+}
+
+async function poll() {
+  try {
+    if (tab === "feed") {
+      const fresh = await api(`/api/calls?after_id=${lastId}&limit=100`);
+      for (const c of fresh.reverse()) {
+        lastId = Math.max(lastId, c.id);
+        if (!calls.has(c.id)) { calls.set(c.id, c); $(".empty")?.remove(); $("#list").insertAdjacentHTML("afterbegin", callHtml(c)); }
+      }
+    }
+    if (since) {
+      const u = await api(`/api/updated?since=${since}`);
+      for (const c of u.calls) if (calls.has(c.id)) { const old = calls.get(c.id);
+        if (old.status !== c.status || old.text !== c.text || old.starred !== c.starred) upsert(c, true); }
+      since = u.now;
+    } else { since = Date.now() / 1000; }
+    const ev = await api(`/api/events?after_id=${lastEventId}&limit=50`);
+    if (ev.length) { lastEventId = ev[0].id; if (tab === "alerts") loadAlerts(); else document.title = "(!) Camp radio hub"; }
+  } catch (e) { /* Pi busy or rebooting: try again next tick */ }
+}
+
+async function loadStatus() {
+  try {
+    const s = await api("/api/status");
+    const p = s.power || {}, q = s.pipeline || {}, m = s.mesh || {};
+    const v = p.volts != null ? `<b class="${p.volts < 12.2 ? "bad" : ""}">${p.volts.toFixed(2)} V</b>` : "<b>no battery sensor</b>";
+    const last = s.last_call ? `${esc(s.last_call.label)} ${fmt(s.last_call.ts)}` : "none";
+    $("#status").innerHTML = `<span>Battery ${v}</span><span>Queue <b>${q.queue ?? "?"}</b>${q.battery_saver ? " (saver)" : ""}</span>
+      <span>Disk <b>${s.disk_free_gb} GB</b></span><span>CPU <b>${s.cpu_temp_c ? s.cpu_temp_c.toFixed(0) + " C" : "?"}</b></span>
+      <span>Alarm link <b class="${m.connected ? "" : "bad"}">${m.connected ? "ok" : "off"}</b></span><span>Last call <b>${last}</b></span>
+      <span>24 h: <b>${Object.entries(s.calls_24h || {}).map(([g, n]) => `${esc(g)} ${n}`).join(", ") || "no calls"}</b></span>`;
+    const sel = $("#chan");
+    if (sel.options.length === 1) for (const ch of s.channels) sel.insertAdjacentHTML("beforeend", `<option>${esc(ch)}</option>`);
+  } catch (e) { $("#status").innerHTML = `<span class="bad">Hub not responding</span>`; }
+}
+
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("nav button").forEach(x => x.classList.toggle("on", x === b));
+  tab = b.dataset.tab; document.title = "Camp radio hub";
+  $("#searchbar").style.display = tab === "search" ? "flex" : "none";
+  tab === "alerts" ? loadAlerts() : loadFeed(true);
+});
+let qTimer; $("#q").oninput = () => { clearTimeout(qTimer); qTimer = setTimeout(() => loadFeed(true), 400); };
+$("#chan").onchange = () => loadFeed(true);
+
+loadStatus(); loadFeed(true);
+api("/api/events?limit=1").then(r => { if (r.length) lastEventId = r[0].id; });
+setInterval(poll, 4000); setInterval(loadStatus, 15000);
+</script>
+</body>
+</html>

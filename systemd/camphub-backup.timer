@@ -1,0 +1,9 @@
+[Unit]
+Description=Camp hub: nightly backup
+
+[Timer]
+OnCalendar=*-*-* 10:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

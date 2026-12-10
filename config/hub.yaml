@@ -1,0 +1,74 @@
+# Camp radio hub settings. setup.sh copies this to /etc/camphub/hub.yaml;
+# edit that copy on the Pi.
+
+paths:
+  recordings: /var/lib/camphub/rec        # RTLSDR-Airband writes here
+  archive: /var/lib/camphub/audio         # processed calls, by day
+  db: /var/lib/camphub/camphub.db
+  status_dir: /run/camphub                # small JSON status files
+  channels: /etc/camphub/channels.yaml
+
+recorder:
+  settle_seconds: 2.0       # file must be unchanged this long before processing
+  min_duration: 0.7         # seconds; shorter clips are key-ups / squelch tails
+  delete_short: true        # delete those short clips instead of archiving
+  keep_days: 60             # audio older than this is deleted (log text is kept)
+
+transcribe:
+  enabled: true
+  whisper_cli: /opt/whisper.cpp/build/bin/whisper-cli
+  model: /opt/whisper.cpp/models/ggml-base.en.bin
+  big_model: /opt/whisper.cpp/models/ggml-small.en.bin   # used by "re-transcribe"
+  threads: 3                # leaves one Pi 5 core free for the recorder
+  # Kept-loaded model server (camphub-whisper.service). Blank = run whisper-cli per clip.
+  server_url: http://127.0.0.1:8178/inference
+  # Silero voice-activity model: skips static, cuts CPU and invented words.
+  vad_model: /opt/whisper.cpp/models/ggml-silero-v5.1.2.bin
+  # Words that help Whisper spell radio jargon and local names. Add your
+  # road names, lakes, and party members' names here.
+  prompt: >-
+    Radio traffic. RR-12, kilometre 23, 23 k, loaded, empty, empties, pickup,
+    logging truck, lowbed, up, down, clear, copy, over, SAR, search and rescue,
+    helicopter, LZ, mayday.
+  min_words: 2              # fewer words = treated as no speech
+  # Skip transcription when the battery is below this (volts). 0 disables.
+  low_battery_volts: 12.3
+
+alerts:
+  ntfy_url: http://127.0.0.1:2586/camphub
+  # Every call in these groups alerts, whatever it says.
+  always_alert_groups: [sar]
+  # Alert when a transcript contains any of these (case-insensitive, whole words).
+  keywords:
+    any: [mayday, emergency, help, fire, injured, hurt, missing, search, rescue, bear]
+    party: [down, shot, blood, lost, stuck, need help]
+  # Alert on road calls within this km range (your camp's position on the road).
+  # Example: {label: RR-12, min: 18, max: 30}. Leave empty to disable.
+  road_km_watch: []
+  dedupe_seconds: 60
+
+weather:
+  enabled: true
+  # Box around your camp: [west_lon, south_lat, east_lon, north_lat].
+  # Example below is around Williams Lake; change it per trip.
+  bbox: [-123.0, 51.6, -121.6, 52.6]
+  interval_minutes: 15
+  url: https://api.weather.gc.ca/collections/weather-alerts/items
+
+mesh:
+  enabled: true
+  device: ""                # blank = auto-detect the Meshtastic node on USB
+  # Only messages on these channel indexes are logged as alarms (0 = primary).
+  channels: [0, 1]
+
+power:
+  enabled: true
+  i2c_bus: 1
+  ina219_address: 0x40
+  warn_volts: 12.2
+  shutdown_volts: 12.0      # LiFePO4 is nearly empty here
+  shutdown_after_seconds: 120
+
+web:
+  host: 0.0.0.0
+  port: 80

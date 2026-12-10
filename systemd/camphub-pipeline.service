@@ -1,0 +1,17 @@
+[Unit]
+Description=Camp hub: clip intake and transcription
+After=camphub-airband.service
+
+[Service]
+User=camphub
+WorkingDirectory=/opt/camphub
+ExecStart=/opt/camphub/venv/bin/python -m hub.pipeline
+Restart=always
+RestartSec=5
+# Transcription is background work: never starve the recorder.
+Nice=10
+RuntimeDirectory=camphub
+RuntimeDirectoryPreserve=yes
+
+[Install]
+WantedBy=multi-user.target

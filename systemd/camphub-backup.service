@@ -1,0 +1,6 @@
+[Unit]
+Description=Camp hub: copy the log to the CAMPBACKUP USB stick
+
+[Service]
+Type=oneshot
+ExecStart=/opt/camphub/tools/backup.sh
