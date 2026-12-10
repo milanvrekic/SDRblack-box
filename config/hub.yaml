@@ -35,7 +35,10 @@ transcribe:
   # Road calls wait (still recorded) while the battery is below this (volts),
   # and during defer_hours. Party and SAR calls are always transcribed at once.
   low_battery_volts: 12.3
-  defer_hours: "22:00-06:00"   # Pi local time; blank = never defer
+  # Keep this inside the road dongle's off hours (channels.yaml) so nothing it
+  # records is held back: a deferred road call's keyword alert (e.g. mayday)
+  # only fires once it is transcribed.
+  defer_hours: "21:00-05:00"   # Pi local time; blank = never defer
 
 alerts:
   ntfy_url: http://127.0.0.1:2586/camphub

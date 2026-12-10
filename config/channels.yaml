@@ -1,9 +1,10 @@
 # Channel plan for the camp radio hub.
 #
-# Each dongle listens to ONE window of at most ~2.2 MHz (RTL-SDR at 2.4 MS/s,
-# minus a margin at the edges). Every channel listed under a dongle is
-# recorded at the same time. Run `python -m hub.gen_airband` after editing:
-# it checks the window and writes the RTLSDR-Airband config.
+# Each dongle listens to ONE window of at most 2.16 MHz. Every channel
+# listed under a dongle is recorded at the same time. The recorder service
+# picks up edits within a minute and chooses the lowest sample rate that
+# fits; if an edit is invalid it keeps recording with the last good plan and
+# logs the problem. Check before saving: `python -m hub.gen_airband -o /tmp/x`.
 #
 # Set each dongle's serial once with tools/set-serial.sh so the Pi always
 # knows which physical dongle is which.
@@ -75,7 +76,7 @@ dongles:
       # Add your 2 m repeater OUTPUT and any simplex channel, e.g.
       #   - {label: PARTY-RPT, freq: 147.xxx, group: party, priority: 1}
       #   - {label: PARTY-SPX, freq: 146.xxx, group: party, priority: 1}
-      # If they are more than ~2.2 MHz from the SAR channels below, the
+      # If they are more than ~2.1 MHz from the SAR channels below, the
       # generator will say so: move SAR to a third dongle (copy this block).
       # ------------------------------------------------------------------
       - {label: SAR-PEPC1, freq: 148.655, group: sar, priority: 1}

@@ -132,14 +132,16 @@ USB power meter.
 | Saving | Setting | Approx. |
 | --- | --- | --- |
 | Road dongle off at night (trucks mostly run by day) | `hours: "05:00-21:00"` on the dongle in `channels.yaml` | 0.7 W average |
-| Lowest sample rate each window allows (road 2.048, SAR 1.536 MS/s instead of 2.4) | automatic in `hub.gen_airband` | 0.3 to 0.5 W |
-| Road calls transcribed in the morning instead of at night | `transcribe.defer_hours` in `hub.yaml` | spreads the load; small saving |
+| Lowest sample rate each window allows (road 2.048, SAR 1.024 MS/s instead of 2.4) | automatic in `hub.gen_airband` | 0.3 to 0.5 W |
+| Road calls held for transcription overnight (same 21:00 to 05:00 window, so normally none are waiting) | `transcribe.defer_hours` in `hub.yaml` | small; matters if you keep the road dongle on 24 h |
 | Bluetooth and unused services off, LEDs off | `setup.sh` | about 0.3 W |
 | An efficient 12 V to 5 V converter (around 95%, not a cheap PD trigger at around 85%) | parts choice | about 0.5 W |
 
 Party and SAR channels are never scheduled off or deferred. Deferred road calls
 are recorded and listed straight away, marked "transcribing...", and get
-their text in the morning.
+their text in the morning. Their keyword alerts (for example "mayday") fire
+only once they are transcribed, so keep `defer_hours` inside the road
+dongle's off hours.
 
 ## Tuning on first use
 

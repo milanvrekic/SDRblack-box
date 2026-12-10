@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import config, db
-from .gen_airband import PlanError, active_dongles, render
+from .gen_airband import PlanError, active_dongles, render, validate
 from .pipeline import write_status
 
 log = logging.getLogger("camphub.recorder")
@@ -57,17 +57,44 @@ class Recorder:
                 self.proc.kill()
         self.proc = None
 
+    def _start(self, want: tuple[str, ...]) -> None:
+        if self.fast_crashes >= 3:
+            # Probably a missing or unplugged dongle: back off instead of spinning.
+            log.error("rtl_airband keeps exiting; is every dongle plugged in? waiting 2 min")
+            time.sleep(120)
+            self.fast_crashes = 0
+        self.proc = self.popen([self.bin, "-F", "-e", "-c", str(self.conf_path)])
+        self.started_at = time.time()
+        self.running = want
+        write_status(self.status_dir, "recorder", {"ts": time.time(), "dongles": list(want)})
+        log.info("recording with: %s", ", ".join(want))
+
     def tick(self, conn) -> tuple[str, ...]:
-        """One scheduling pass. Returns the names of dongles now recording."""
+        """One scheduling pass. Returns the names of dongles now recording.
+
+        A broken channels.yaml never stops recording: the last good config
+        keeps running (and is restarted if it crashes) until the file is fixed."""
         plan_changed = self._plan_changed()
-        plan = config.load_channels(self.channels_path)
-        now = self.clock().time()
-        want = tuple(d["name"] for d in active_dongles(plan, now))
         died = self.proc is not None and self.proc.poll() is not None
         if died:
             self.fast_crashes = self.fast_crashes + 1 if time.time() - self.started_at < 60 else 0
             log.warning("rtl_airband exited with %s", self.proc.returncode)
             self.proc = None
+        try:
+            plan = config.load_channels(self.channels_path)
+            problems = validate(plan)
+            if problems:
+                raise PlanError("; ".join(problems))
+            now = self.clock().time()
+            want = tuple(d["name"] for d in active_dongles(plan, now))
+        except Exception as e:  # bad YAML, bad plan: keep the last good config
+            if plan_changed:
+                log.error("channel plan problem: %s", e)
+                db.add_event(conn, "system", f"Channel plan problem, still using the last good plan: {e}",
+                             source="recorder")
+            if died and self.running and self.conf_path.exists():
+                self._start(self.running)
+            return self.running
         if want == self.running and not plan_changed and not died:
             return self.running
         if want != self.running:
@@ -75,33 +102,18 @@ class Recorder:
             off = sorted(set(self.running) - set(want))
             msg = "; ".join(x for x in (f"on: {', '.join(on)}" if on else "",
                                         f"off: {', '.join(off)}" if off else "") if x)
-            if self.running or want:
-                db.add_event(conn, "system", f"Recorder schedule ({msg})", source="recorder")
+            db.add_event(conn, "system", f"Recorder schedule ({msg})", source="recorder")
+        text = render(plan, self.rec_dir, now) if want else None  # validated above: cannot fail
         self.stop()
         self.running = ()
         if not want:
             write_status(self.status_dir, "recorder", {"ts": time.time(), "dongles": []})
             return ()
-        if self.fast_crashes >= 3:
-            # Probably a missing or unplugged dongle: back off instead of spinning.
-            log.error("rtl_airband keeps exiting; is every dongle plugged in? waiting 2 min")
-            time.sleep(120)
-            self.fast_crashes = 0
-        try:
-            text = render(plan, self.rec_dir, now)
-        except PlanError as e:
-            log.error("channel plan problem: %s", e)
-            db.add_event(conn, "system", f"Channel plan problem: {e}", source="recorder")
-            return ()
         Path(self.status_dir).mkdir(parents=True, exist_ok=True)
         tmp = self.conf_path.with_suffix(".tmp")
         tmp.write_text(text)
         os.replace(tmp, self.conf_path)
-        self.proc = self.popen([self.bin, "-F", "-e", "-c", str(self.conf_path)])
-        self.started_at = time.time()
-        self.running = want
-        write_status(self.status_dir, "recorder", {"ts": time.time(), "dongles": list(want)})
-        log.info("recording with: %s", ", ".join(want))
+        self._start(want)
         return want
 
 

@@ -127,15 +127,23 @@ POL
 step "Power savings"
 # Bluetooth off; LEDs off (tiny saving, but no glow in the tent). If the LED
 # lines do nothing on your board revision they are harmless.
-for line in "dtoverlay=disable-bt" "dtparam=act_led_trigger=none" "dtparam=act_led_activelow=off" \
+BT_OVERLAY=disable-bt
+grep -q "Raspberry Pi 5" /proc/device-tree/model 2>/dev/null && BT_OVERLAY=disable-bt-pi5
+for line in "dtoverlay=$BT_OVERLAY" "dtparam=act_led_trigger=none" "dtparam=act_led_activelow=off" \
             "dtparam=pwr_led_trigger=default-on" "dtparam=pwr_led_activelow=off"; do
   grep -qx "$line" "$CFG" || echo "$line" >> "$CFG"
 done
 for s in bluetooth hciuart ModemManager triggerhappy cups; do
   systemctl disable --now "$s" 2>/dev/null || true
 done
-# Schedules in channels.yaml and hub.yaml use Pi local time.
-timedatectl set-timezone "${CAMPHUB_TZ:-America/Vancouver}"
+# Schedules in channels.yaml and hub.yaml use Pi local time. Only set the
+# zone if asked (CAMPHUB_TZ=...) or if it is still the image default (UTC).
+CUR_TZ=$(timedatectl show -p Timezone --value 2>/dev/null || echo "")
+if [ -n "${CAMPHUB_TZ:-}" ]; then
+  timedatectl set-timezone "$CAMPHUB_TZ" || true
+elif [ -z "$CUR_TZ" ] || [ "$CUR_TZ" = "UTC" ] || [ "$CUR_TZ" = "Etc/UTC" ]; then
+  timedatectl set-timezone America/Vancouver || true
+fi
 
 step "Hostname and hotspot"
 OLD_HOST=$(hostname)

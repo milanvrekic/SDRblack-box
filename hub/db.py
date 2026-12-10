@@ -85,13 +85,16 @@ def add_call(conn, *, ts, label, grp, freq, priority, path, duration, status="pe
     return cur.lastrowid if cur.rowcount else None
 
 
-def next_pending(conn):
+def next_pending(conn, max_priority: int | None = None):
     """Highest priority first (1 before 2), then newest first so live traffic
-    is never stuck behind a backlog. Big-model re-runs go last."""
-    return conn.execute(
-        "SELECT * FROM calls WHERE status='pending'"
-        " ORDER BY want_big ASC, priority ASC, ts DESC LIMIT 1"
-    ).fetchone()
+    is never stuck behind a backlog. Big-model re-runs go last.
+    max_priority=1 picks only party/SAR calls (used while deferring)."""
+    sql, args = "SELECT * FROM calls WHERE status='pending'", []
+    if max_priority is not None:
+        sql += " AND priority <= ?"
+        args.append(max_priority)
+    sql += " ORDER BY want_big ASC, priority ASC, ts DESC LIMIT 1"
+    return conn.execute(sql, args).fetchone()
 
 
 def pending_count(conn) -> int:

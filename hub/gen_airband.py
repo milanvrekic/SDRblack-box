@@ -19,8 +19,9 @@ from . import config
 # RTL-SDR rates that are whole multiples of Airband's 16 kHz NFM audio rate,
 # lowest first. Lower rate = less CPU for the recorder.
 SAMPLE_RATES_MHZ = (1.024, 1.536, 2.048, 2.4)
-# Airband warns past 90% of half the rate; stay a little inside that.
-USABLE_FRACTION = 0.88
+# Channels may sit up to 90% of the way to the window edge (RTLSDR-Airband's
+# own warning threshold): 2.16 MHz at 2.4 MS/s.
+USABLE_FRACTION = 0.90
 DC_GUARD_MHZ = 0.025
 # RTLSDR-Airband drops transmissions shorter than this at the source (key-ups).
 DROP_SHORTER_THAN_S = 0.5
