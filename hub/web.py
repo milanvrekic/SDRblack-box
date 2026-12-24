@@ -150,6 +150,7 @@ def status():
         "now": time.time(),
         "power": read_status(sd, "power"),
         "pipeline": read_status(sd, "pipeline"),
+        "recorder": read_status(sd, "recorder"),
         "mesh": read_status(sd, "mesh"),
         "weather": read_status(sd, "weather"),
         "disk_free_gb": round(du.free / 1e9, 1),

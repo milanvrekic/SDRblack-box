@@ -1,6 +1,6 @@
 [Unit]
 Description=Camp hub: clip intake and transcription
-After=camphub-airband.service
+After=camphub-recorder.service camphub-whisper.service
 
 [Service]
 User=camphub

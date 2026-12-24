@@ -98,6 +98,7 @@ def test_clean_text(raw, clean):
 @pytest.mark.parametrize("text,km", [
     ("loaded at 23 k on RR-12", 23), ("km 7 empty", 7), ("at kilometre 45 now", 45),
     ("ok 23 copy", None), ("12 kilometers up", 12), ("RR-12 clear", None),
+    ("copy 10-4 k", None), ("10-4, loaded at 23 k", 23), ("k 10-4", None),
 ])
 def test_extract_km(text, km):
     assert transcribe.extract_km(text) == km
@@ -232,7 +233,7 @@ def test_worker_transcribes_and_alerts(cfg):
 
 def test_worker_battery_saver_only_does_priority_1(cfg):
     conn, road = _queued(cfg, "RR-12", "road", 2, ts=20)
-    pipeline.write_status(cfg["paths"]["status_dir"], "power", {"volts": 11.9})
+    pipeline.write_status(cfg["paths"]["status_dir"], "power", {"volts": 11.9, "ts": time.time()})
     w = pipeline.Worker(cfg, Recorder(), alerts.Rules(cfg["alerts"]), transcriber=FakeTr())
     assert w.step(conn) is False
     _, party = _queued(cfg, "PARTY", "party", 1, ts=5)
@@ -375,20 +376,84 @@ class FakeProc:
         self.returncode = -9
 
 
+def _recorder(cfg, clock=None, **kw):
+    procs = []
+    r = recorder.Recorder(cfg, popen=lambda cmd: procs.append(FakeProc(cmd)) or procs[-1],
+                          clock=lambda: clock[0] if clock else _dt(2026, 12, 10, 12, 0), **kw)
+    return r, procs
+
+
+def _live(procs):
+    """Config file names of the processes still running."""
+    return sorted(Path(p.cmd[-1]).name for p in procs if p.returncode is None)
+
+
 def test_recorder_switches_dongles_on_schedule(cfg):
-    procs, now = [], [_dt(2026, 12, 10, 12, 0)]
-    r = recorder.Recorder(cfg, popen=lambda cmd: procs.append(FakeProc(cmd)) or procs[-1], clock=lambda: now[0])
+    now = [_dt(2026, 12, 10, 12, 0)]
+    r, procs = _recorder(cfg, now)
     conn = db.connect(cfg["paths"]["db"])
-    assert r.tick(conn) == ("road", "party")
-    assert "RR-01" in r.conf_path.read_text()
-    assert r.tick(conn) == ("road", "party") and len(procs) == 1     # no needless restart
+    assert r.tick(conn) == ("road", "party") and len(procs) == 2      # one process per dongle
+    assert "RR-01" in r.conf_path("road").read_text() and "SAR-RPT" not in r.conf_path("road").read_text()
+    assert "SAR-RPT" in r.conf_path("party").read_text()
+    assert r.tick(conn) == ("road", "party") and len(procs) == 2      # no needless restart
     now[0] = _dt(2026, 12, 10, 23, 0)
-    assert r.tick(conn) == ("party",) and len(procs) == 2 and procs[0].signals
-    assert "RR-01" not in r.conf_path.read_text()
+    assert r.tick(conn) == ("party",) and len(procs) == 2
+    road, party = procs
+    assert road.signals and not party.signals                         # party never interrupted
     ev = conn.execute("SELECT message FROM events WHERE kind='system' ORDER BY id DESC").fetchone()[0]
     assert "off: road" in ev
-    procs[-1].returncode = 1                                          # crash: restarted
+    party.returncode = 1                                              # crash: restarted
     assert r.tick(conn) == ("party",) and len(procs) == 3
+    now[0] = _dt(2026, 12, 11, 6, 0)
+    assert r.tick(conn) == ("road", "party")
+    assert _live(procs) == ["rtl_airband-party.conf", "rtl_airband-road.conf"]
+    assert not procs[2].signals                                       # road coming back on leaves party alone
+
+
+def test_unplugged_dongle_does_not_stop_the_other(cfg):
+    clock = [1000.0]
+    notes = Recorder()
+    r, procs = _recorder(cfg, notifier=notes, now=lambda: clock[0])
+    conn = db.connect(cfg["paths"]["db"])
+    r.tick(conn)
+    road, party = procs
+    for _ in range(recorder.FAST_CRASH_LIMIT):                        # road dongle missing: exits at once
+        [p for p in procs if "road" in p.cmd[-1]][-1].returncode = 1
+        clock[0] += 20
+        r.tick(conn)
+    assert party.returncode is None and not party.signals             # party kept recording throughout
+    assert _live(procs) == ["rtl_airband-party.conf"]
+    assert len(notes.sent) == 1 and "road" in notes.sent[0][1]
+    n = len(procs)
+    clock[0] += 20
+    r.tick(conn)
+    assert len(procs) == n                                            # backing off, not spinning
+    st = pipeline.read_status(cfg["paths"]["status_dir"], "recorder")
+    assert st["dongles"] == ["party"] and st["down"] == ["road"]
+    clock[0] += recorder.RETRY_SECONDS                                # plugged back in: retried and stays up
+    r.tick(conn)
+    assert len(procs) == n + 1
+    clock[0] += recorder.FAST_CRASH_SECONDS + 1
+    r.tick(conn)
+    assert pipeline.read_status(cfg["paths"]["status_dir"], "recorder")["down"] == []
+    msgs = [m[0] for m in conn.execute("SELECT message FROM events WHERE source='recorder'")]
+    assert any("not recording" in m for m in msgs) and any("recording again" in m for m in msgs)
+    assert len(notes.sent) == 1
+
+
+def test_editing_one_dongle_restarts_only_that_one(cfg, tmp_path):
+    chans = tmp_path / "channels.yaml"
+    chans.write_text((REPO / "config" / "channels.yaml").read_text())
+    cfg["paths"]["channels"] = str(chans)
+    r, procs = _recorder(cfg)
+    conn = db.connect(cfg["paths"]["db"])
+    r.tick(conn)
+    road, party = procs
+    chans.write_text(chans.read_text().replace(
+        "      - {label: SAR-PEPC1,", "      - {label: PARTY-SPX, freq: 148.300, group: party, priority: 1}\n      - {label: SAR-PEPC1,"))
+    r.tick(conn)
+    assert party.signals and not road.signals and len(procs) == 3
+    assert "PARTY-SPX" in r.conf_path("party").read_text()
 
 
 def test_worker_defers_road_at_night(cfg):
@@ -407,21 +472,19 @@ def test_recorder_keeps_recording_when_plan_is_broken(cfg, tmp_path):
     chans = tmp_path / "channels.yaml"
     chans.write_text((REPO / "config" / "channels.yaml").read_text())
     cfg["paths"]["channels"] = str(chans)
-    procs = []
-    r = recorder.Recorder(cfg, popen=lambda cmd: procs.append(FakeProc(cmd)) or procs[-1],
-                          clock=lambda: _dt(2026, 12, 10, 12, 0))
+    r, procs = _recorder(cfg)
     conn = db.connect(cfg["paths"]["db"])
     assert r.tick(conn) == ("road", "party")
-    good = r.conf_path.read_text()
+    good = r.conf_path("road").read_text()
     chans.write_text(chans.read_text().replace("label: RR-02", "label: RR_02"))
     os.utime(chans, (time.time() + 5, time.time() + 5))
-    assert r.tick(conn) == ("road", "party") and len(procs) == 1 and not procs[0].signals
+    assert r.tick(conn) == ("road", "party") and len(procs) == 2 and not any(p.signals for p in procs)
     assert r.tick(conn) == ("road", "party")
     probs = conn.execute("SELECT COUNT(*) FROM events WHERE message LIKE 'Channel plan problem%'").fetchone()[0]
     assert probs == 1                                   # logged once, not every tick
     procs[0].returncode = 1                             # crash while the file is broken
-    assert r.tick(conn) == ("road", "party") and len(procs) == 2
-    assert r.conf_path.read_text() == good
+    assert r.tick(conn) == ("road", "party") and len(procs) == 3
+    assert r.conf_path("road").read_text() == good
 
 
 def test_night_rerun_of_party_call_not_blocked_by_road(cfg):
@@ -440,3 +503,95 @@ def test_bad_defer_hours_does_not_crash(cfg):
     cfg["transcribe"]["defer_hours"] = "10pm-6am"
     w = pipeline.Worker(cfg, Recorder(), alerts.Rules(cfg["alerts"]), transcriber=FakeTr())
     assert w.defer_hours is None and w.deferring() in (False, True)
+
+
+# ---------------------------------------------------------------- review fixes
+def test_new_channel_gets_its_group_without_a_restart(cfg, tmp_path):
+    chans = tmp_path / "channels.yaml"
+    chans.write_text((REPO / "config" / "channels.yaml").read_text())
+    cfg["paths"]["channels"] = str(chans)
+    it = pipeline.Intake(cfg, Recorder(), alerts.Rules(cfg["alerts"]))
+    conn = db.connect(cfg["paths"]["db"])
+    chans.write_text(chans.read_text().replace(
+        "      - {label: SAR-PEPC1,", "      - {label: PARTY-SPX, freq: 148.300, group: party, priority: 1}\n      - {label: SAR-PEPC1,"))
+    os.utime(chans, (time.time() + 5, time.time() + 5))
+    src = Path(cfg["paths"]["recordings"]) / "PARTY-SPX_20261210_223015.mp3"
+    make_clip(src, 2)
+    cid = it.handle(conn, src)
+    r = conn.execute("SELECT grp, priority FROM calls WHERE id=?", (cid,)).fetchone()
+    assert (r["grp"], r["priority"]) == ("party", 1)
+    chans.write_text("dongles: [oops")                    # a broken file keeps the last good list
+    os.utime(chans, (time.time() + 9, time.time() + 9))
+    it.reload_channels()
+    assert "PARTY-SPX" in it.channels
+
+
+def test_power_cut_between_log_and_move_still_gets_transcribed(cfg):
+    rec = Path(cfg["paths"]["recordings"])
+    src = rec / "SAR-RPT_20261210_223015.mp3"
+    make_clip(src, 2)
+    notes = Recorder()
+    rules = alerts.Rules(cfg["alerts"])
+    it = pipeline.Intake(cfg, notes, rules)
+    conn = db.connect(cfg["paths"]["db"])
+    label, ts = pipeline.parse_name(src)
+    dest = Path(cfg["paths"]["archive"]) / "2026-12-10" / src.name
+    cid = db.add_call(conn, ts=ts, label=label, grp="sar", freq=148.75, priority=1, path=dest, duration=2)
+    w = pipeline.Worker(cfg, notes, rules, transcriber=FakeTr("Team two at the LZ"))
+    w.step(conn)                                           # after reboot the worker runs first
+    assert conn.execute("SELECT status FROM calls WHERE id=?", (cid,)).fetchone()[0] == "error"
+    assert it.handle(conn, src) == cid                     # then intake files the clip
+    assert any("radio traffic" in n[0] for n in notes.sent)   # the SAR alert is not lost
+    assert w.step(conn) is True
+    r = conn.execute("SELECT status, text FROM calls WHERE id=?", (cid,)).fetchone()
+    assert (r["status"], r["text"]) == ("done", "Team two at the LZ")
+
+
+class NoBigTr(FakeTr):
+    def available(self, big=False):
+        return not big
+
+
+@pytest.mark.parametrize("why", ["no_big_model", "audio_pruned", "run_fails", "no_speech"])
+def test_better_never_loses_the_transcript(cfg, why):
+    conn, cid = _queued(cfg)
+    notes = Recorder()
+    w = pipeline.Worker(cfg, notes, alerts.Rules(cfg["alerts"]), transcriber=FakeTr())
+    w.step(conn)
+    conn.execute("UPDATE calls SET status='pending', want_big=1 WHERE id=?", (cid,)); conn.commit()
+    if why == "no_big_model":
+        w.tr = NoBigTr()
+    elif why == "audio_pruned":
+        Path(conn.execute("SELECT path FROM calls WHERE id=?", (cid,)).fetchone()[0]).unlink()
+    elif why == "run_fails":
+        w.tr = FakeTr(fail=True)
+    else:
+        w.tr.run = lambda path, big=False: ("no_speech", "", "ggml-small.en.bin")
+    assert w.step(conn) is True and w.step(conn) is False
+    r = conn.execute("SELECT * FROM calls WHERE id=?", (cid,)).fetchone()
+    assert (r["status"], r["text"], r["km"], r["want_big"]) == ("done", "Elk down at 23 k, need help", 23, 0)
+
+
+def test_better_does_not_alert_twice(cfg):
+    conn, cid = _queued(cfg)
+    notes = Recorder()
+    w = pipeline.Worker(cfg, notes, alerts.Rules(cfg["alerts"]), transcriber=FakeTr())
+    w.step(conn)
+    conn.execute("UPDATE calls SET status='pending', want_big=1 WHERE id=?", (cid,)); conn.commit()
+    w.tr = FakeTr("Elk down at 23 k, we need help")
+    w.step(conn)
+    r = conn.execute("SELECT text, model FROM calls WHERE id=?", (cid,)).fetchone()
+    assert r["text"] == "Elk down at 23 k, we need help" and r["model"] == "ggml-small.en.bin"
+    assert len(notes.sent) == 1
+    assert conn.execute("SELECT COUNT(*) FROM events WHERE kind='alert'").fetchone()[0] == 1
+
+
+def test_stale_battery_reading_does_not_hold_road_calls(cfg):
+    conn, road = _queued(cfg, "RR-12", "road", 2, ts=20)
+    w = pipeline.Worker(cfg, Recorder(), alerts.Rules(cfg["alerts"]), transcriber=FakeTr())
+    w.clock = lambda: _dt(2026, 12, 10, 12, 0)
+    pipeline.write_status(cfg["paths"]["status_dir"], "power", {"volts": 11.9, "ts": time.time()})
+    assert w.battery_low() and w.step(conn) is False
+    pipeline.write_status(cfg["paths"]["status_dir"], "power",
+                          {"volts": 11.9, "ts": time.time() - pipeline.POWER_STALE_SECONDS - 1})
+    assert not w.battery_low() and w.step(conn) is True

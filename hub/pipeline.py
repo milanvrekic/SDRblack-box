@@ -25,6 +25,7 @@ from .transcribe import Transcriber, extract_km
 
 log = logging.getLogger("camphub.pipeline")
 
+POWER_STALE_SECONDS = 120   # hub.power writes a reading every 10 s
 AUDIO_EXT = {".mp3", ".wav", ".ogg", ".opus", ".flac"}
 NAME_RE = re.compile(r"^(?P<label>[^_]+)_(?P<d>\d{8})_(?P<t>\d{6})")
 
@@ -87,11 +88,30 @@ class Intake:
         self.min_dur = float(r.get("min_duration", 0.7))
         self.delete_short = bool(r.get("delete_short", True))
         self.keep_days = int(r.get("keep_days", 60))
-        self.channels = config.channel_index()
+        self.channels_path = p.get("channels")
+        self._channels_mtime = None
+        self.channels: dict[str, dict] = {}
+        self.reload_channels()
         self.notifier = notifier
         self.rules = rules
         self._sizes: dict[Path, tuple[int, float]] = {}
         self._last_prune = 0.0
+
+    def reload_channels(self) -> None:
+        """Re-read channels.yaml when it changes, so a channel added in camp gets
+        its group and priority straight away (the recorder picks it up too).
+        A file that does not parse keeps the last good list."""
+        try:
+            m = os.stat(self.channels_path).st_mtime if self.channels_path else None
+        except OSError:
+            m = None
+        if self.channels and m == self._channels_mtime:
+            return
+        self._channels_mtime = m
+        try:
+            self.channels = config.channel_index(config.load_channels(self.channels_path))
+        except Exception as e:
+            log.error("could not read the channel list, keeping the old one: %s", e)
 
     def ready_files(self, now: float | None = None) -> list[Path]:
         """Clips that have stopped growing for `settle` seconds."""
@@ -124,6 +144,7 @@ class Intake:
             else:
                 shutil.move(str(src), str(unique_dest(self.archive / "short" / src.name)))
             return None
+        self.reload_channels()
         ch = self.channels.get(label, {})
         day = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
         dest = unique_dest(self.archive / day / src.name)
@@ -136,6 +157,10 @@ class Intake:
         # Logged first, moved second: after a power cut the clip is still in
         # the recordings folder, gets the same name, and the insert is a no-op.
         shutil.move(str(src), str(dest))
+        if call_id is None:
+            # Already logged before a power cut. The worker may have looked for
+            # the audio before this move and given up: queue it again.
+            call_id = db.requeue_missing(conn, dest)
         if call_id and grp in self.rules.always:
             secs = f"{dur:.0f} s" if dur else "?"
             self.notifier.send(f"{label}: radio traffic", f"{grp.upper()} call on {label}, {secs}",
@@ -191,8 +216,13 @@ class Worker:
     def battery_low(self) -> bool:
         if not self.low_v:
             return False
-        v = read_status(self.status_dir, "power").get("volts")
-        return v is not None and v < self.low_v
+        st = read_status(self.status_dir, "power")
+        v, ts = st.get("volts"), st.get("ts")
+        # A reading the battery monitor has not refreshed is not trusted: if the
+        # monitor stopped after a low reading, road calls would wait forever.
+        if v is None or ts is None or time.time() - ts > POWER_STALE_SECONDS:
+            return False
+        return v < self.low_v
 
     def night(self) -> bool:
         return self.defer_hours is not None and in_hours(self.defer_hours, self.clock().time())
@@ -209,22 +239,32 @@ class Worker:
         row = db.next_pending(conn, max_priority=1 if self.deferring() else None)
         if row is None:
             return False
-        if not self.enabled or not self.tr.available(big=bool(row["want_big"])):
-            db.set_result(conn, row["id"], status="skipped")
+        big = bool(row["want_big"])
+        # A "Better" re-run of a call that already has text must never lose it:
+        # if the re-run cannot happen or finds nothing, the old text stays.
+        keep = big and bool(row["text"])
+        if not self.enabled or not self.tr.available(big=big):
+            db.keep_text(conn, row["id"]) if keep else db.set_result(conn, row["id"], status="skipped")
             return True
         path = Path(row["path"])
         if not path.exists():
-            db.set_result(conn, row["id"], status="error", text="audio file missing")
+            if keep:
+                db.keep_text(conn, row["id"])
+            else:
+                db.set_result(conn, row["id"], status="error", text=db.MISSING_AUDIO)
             return True
         try:
-            status, text, model = self.tr.run(path, big=bool(row["want_big"]))
+            status, text, model = self.tr.run(path, big=big)
         except Exception as e:
             log.warning("transcription failed for %s: %s", path, e)
-            db.set_result(conn, row["id"], status="error")
+            db.keep_text(conn, row["id"]) if keep else db.set_result(conn, row["id"], status="error")
+            return True
+        if keep and status != "done":
+            db.keep_text(conn, row["id"])
             return True
         km = extract_km(text) if text else None
         db.set_result(conn, row["id"], status=status, text=text, model=model, km=km)
-        if status == "done":
+        if status == "done" and not big:   # a re-run was already alerted on the first pass
             reasons = self.rules.reasons(label=row["label"], grp=row["grp"], text=text, km=km)
             if reasons:
                 db.add_event(conn, "alert", f"{row['label']}: {text}", source=row["label"],
