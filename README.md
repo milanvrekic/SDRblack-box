@@ -61,7 +61,8 @@ updates the code and leaves your settings in `/etc/camphub` alone.
 ## Set your channels
 
 Edit `/etc/camphub/channels.yaml` and add your party's frequencies under the
-`party` dongle. The recorder picks up the change within a minute. To check
+`party` dongle. The recorder and the log pick up the change within a minute,
+and only the dongle you edited restarts. To check
 the plan first:
 
 ```bash
@@ -99,7 +100,7 @@ services after changing it: `sudo systemctl restart 'camphub-*'`.
 
 | Service | What it does |
 | --- | --- |
-| `camphub-recorder` | runs RTLSDR-Airband with the dongles scheduled on now; each transmission becomes its own file |
+| `camphub-recorder` | runs one RTLSDR-Airband process per dongle scheduled on now; each transmission becomes its own file |
 | `camphub-whisper` | whisper.cpp server with base.en and Silero VAD, kept in memory |
 | `camphub-pipeline` | files clips, transcribes them (party/SAR first), runs alerts |
 | `camphub-web` | phone page on port 80 |
@@ -115,6 +116,9 @@ Logs: `journalctl -u camphub-pipeline -f`.
 - **The power is cut:** every call is committed to the log before it is
   moved, and the database runs in WAL mode with full sync. At most, the call
   being processed when power dropped is lost.
+- **A dongle comes unplugged:** each dongle has its own recorder process, so
+  the other one keeps recording. The page shows the dongle as down, an alert
+  is logged and pushed, and it is retried every 2 minutes.
 - **The battery runs low:** below 12.3 V, only party and SAR calls are
   transcribed and road calls wait in the queue. At 12.0 V for 2 minutes, the
   Pi shuts down cleanly.

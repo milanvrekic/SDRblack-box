@@ -86,6 +86,9 @@ def main() -> int:
             v = sorted(readings)[len(readings) // 2]
             state = mon.update(v)
             write_status(status_dir, "power", {"volts": round(v, 3), "state": state, "ts": time.time(), "sensor": True})
+            if state == "shutdown":
+                time.sleep(60)  # the Pi is going down; if it somehow is not, ask again in a minute
+                continue
         except Exception:
             log.exception("battery read failed")
         time.sleep(10)

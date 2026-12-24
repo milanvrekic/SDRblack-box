@@ -85,6 +85,29 @@ def add_call(conn, *, ts, label, grp, freq, priority, path, duration, status="pe
     return cur.lastrowid if cur.rowcount else None
 
 
+MISSING_AUDIO = "audio file missing"
+
+
+def requeue_missing(conn, path) -> int | None:
+    """A call logged before a power cut whose clip has only now been filed:
+    put it back in the queue if the worker already gave up on it.
+    Returns the call id, or None if no such call is logged."""
+    row = conn.execute("SELECT id FROM calls WHERE path=?", (str(path),)).fetchone()
+    if row is None:
+        return None
+    conn.execute("UPDATE calls SET status='pending', text='', updated=? WHERE id=? AND status='error' AND text=?",
+                 (time.time(), row["id"], MISSING_AUDIO))
+    conn.commit()
+    return row["id"]
+
+
+def keep_text(conn, call_id) -> None:
+    """A "Better" re-run that produced nothing: drop the request and keep the
+    transcript the call already had."""
+    conn.execute("UPDATE calls SET status='done', want_big=0, updated=? WHERE id=?", (time.time(), call_id))
+    conn.commit()
+
+
 def next_pending(conn, max_priority: int | None = None):
     """Highest priority first (1 before 2), then newest first so live traffic
     is never stuck behind a backlog. Big-model re-runs go last.

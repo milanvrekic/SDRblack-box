@@ -20,10 +20,10 @@ HALLUCINATIONS = {
 TAG_RE = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*")  # [BLANK_AUDIO], (static), *beep*
 SPACE_RE = re.compile(r"\s+")
 
-# "k 23", "km 23", "kilometre 23", "23 k", "23 km", "23 kilometres"
+# "k 23", "km 23", "kilometre 23", "23 k", "23 km", "23 kilometres"; not the 4 in "10-4 k"
 _KM_WORDS = r"(?:k|km|kms|klick|klicks|kilomet(?:er|re)s?)"
 KM_RE = re.compile(
-    rf"\b{_KM_WORDS}\s*(\d{{1,3}})\b|\b(\d{{1,3}})\s*{_KM_WORDS}\b", re.IGNORECASE
+    rf"\b{_KM_WORDS}\s*(\d{{1,3}})\b(?!-\d)|(?<![\d-])(\d{{1,3}})\s*{_KM_WORDS}\b", re.IGNORECASE
 )
 
 TMP_DIR = "/dev/shm" if os.path.isdir("/dev/shm") else None  # keep scratch off the SD card
